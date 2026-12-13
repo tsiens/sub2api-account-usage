@@ -1,6 +1,6 @@
 [package]
 name = "sub2api-account-usage"
-version = "1.2.5"
+version = "1.3.0"
 description = "Windows 10/11 system tray monitor for Sub2API account usage"
 authors = ["tsiens"]
 license = "MIT"
@@ -30,6 +30,7 @@ tauri = { version = "2", features = ["image-png", "tray-icon"] }
 tauri-plugin-single-instance = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "process", "rt-multi-thread", "sync", "time"] }
+toml_edit = "=0.19.15"
 url = "2"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",

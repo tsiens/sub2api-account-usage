@@ -106,28 +106,122 @@ pub fn prepare_models() -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodexAuthMode {
+    ApiKey,
+    Chatgpt,
+}
+
+impl CodexAuthMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "apikey" => Ok(Self::ApiKey),
+            "chatgpt" => Ok(Self::Chatgpt),
+            _ => Err("未知的 Codex 认证模式。".into()),
+        }
+    }
+
+    fn from_config(doc: &toml_edit::Document) -> Self {
+        let provider_auth = doc
+            .get("model_providers")
+            .and_then(|v| v.as_table_like())
+            .and_then(|v| v.get("sub2api"))
+            .and_then(|v| v.as_table_like())
+            .and_then(|v| v.get("requires_openai_auth"))
+            .and_then(|v| v.as_bool());
+        if doc.get("forced_login_method").and_then(|v| v.as_str()) == Some("chatgpt")
+            && provider_auth == Some(true)
+        {
+            Self::Chatgpt
+        } else {
+            Self::ApiKey
+        }
+    }
+}
+
+fn parse_codex_config(text: &str) -> Result<toml_edit::Document, String> {
+    // Parser diagnostics can contain user secrets; do not include them in errors or logs.
+    text.parse()
+        .map_err(|_| "无法解析 Codex 配置，请先检查 config.toml 格式。".into())
+}
+
+#[tauri::command]
+pub fn get_codex_settings() -> Result<Value, String> {
+    let config = get_codex_config()?;
+    let doc = parse_codex_config(&config)?;
+    let provider = doc
+        .get("model_providers")
+        .and_then(|value| value.as_table_like())
+        .and_then(|value| value.get("sub2api"))
+        .and_then(|value| value.as_table_like());
+    let auth_mode = match CodexAuthMode::from_config(&doc) {
+        CodexAuthMode::ApiKey => "apikey",
+        CodexAuthMode::Chatgpt => "chatgpt",
+    };
+    Ok(json!({
+        "authMode": auth_mode,
+        "bearerToken": provider.and_then(|p| p.get("experimental_bearer_token")).and_then(|v| v.as_str()).unwrap_or(""),
+        "supportsWebsockets": provider.and_then(|p| p.get("supports_websockets")).and_then(|v| v.as_bool()).unwrap_or(false),
+    }))
+}
+
 #[tauri::command]
 pub fn save_codex_config(
     base_url: String,
     bearer_token: String,
     supports_websockets: bool,
-) -> Result<(), String> {
+    auth_mode: String,
+) -> Result<bool, String> {
     let config_path = codex_config_path()?;
-    let original = if config_path.exists() {
-        fs::read_to_string(&config_path)
-            .map_err(|error| format!("读取 config.toml 失败：{error}"))?
-    } else {
-        String::new()
+    let original = match fs::read_to_string(&config_path) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("读取 config.toml 失败：{error}")),
     };
-
-    let (candidate, changed) =
-        merge_codex_config(&original, &base_url, &bearer_token, supports_websockets);
-    if changed {
+    let mode = CodexAuthMode::parse(&auth_mode)?;
+    let (candidate, mode_changed) = merge_codex_config(
+        original.as_deref().unwrap_or(""),
+        &base_url,
+        &bearer_token,
+        supports_websockets,
+        mode,
+    )?;
+    if original.as_deref() != Some(candidate.as_str()) {
+        if let Some(content) = &original {
+            back_up_content(content, "codex", "config")?;
+        }
         write_atomic(&config_path, &candidate)?;
-        back_up_content(&candidate, "codex", "config")
-    } else {
-        Ok(())
     }
+    Ok(mode_changed)
+}
+
+fn set_value(table: &mut dyn toml_edit::TableLike, key: &str, mut new_value: toml_edit::Value) {
+    if let Some(item) = table.get_mut(key) {
+        if let Some(current) = item.as_value_mut() {
+            if (current.as_str().is_some() && current.as_str() == new_value.as_str())
+                || (current.as_bool().is_some() && current.as_bool() == new_value.as_bool())
+            {
+                return;
+            }
+            *new_value.decor_mut() = current.decor().clone();
+            *current = new_value;
+            return;
+        }
+    }
+    table.insert(key, toml_edit::Item::Value(new_value));
+}
+
+fn ensure_table<'a>(
+    parent: &'a mut dyn toml_edit::TableLike,
+    key: &str,
+) -> Result<&'a mut dyn toml_edit::TableLike, String> {
+    if parent.get(key).is_none() {
+        parent.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    parent
+        .get_mut(key)
+        .and_then(|item| item.as_table_like_mut())
+        .ok_or_else(|| format!("Codex 配置中的 {key} 不是有效的表。"))
 }
 
 fn merge_codex_config(
@@ -135,151 +229,67 @@ fn merge_codex_config(
     base_url: &str,
     bearer_token: &str,
     supports_websockets: bool,
-) -> (String, bool) {
-    let base = base_url.trim_end_matches('/');
-    let catalog_val = "\"~/.codex/models.json\"";
-
-    let lines: Vec<&str> = original.lines().collect();
-    let first_table = lines
-        .iter()
-        .position(|line| line.trim().starts_with('['))
-        .unwrap_or(lines.len());
-
-    let mut out = String::new();
-    let mut seen_root = Vec::new();
-
-    // 更新 root 区键值（保持原缩进），其他行原样保留。
-    for line in lines.iter().take(first_table) {
-        let line = *line;
-        let trimmed = line.trim();
-        let indent = &line[..line.len() - trimmed.len()];
-        let updated = root_value(trimmed, catalog_val);
-        if let Some((key, value)) = updated {
-            seen_root.push(key);
-            out.push_str(&format!("{indent}{key} = {value}\n"));
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
+    auth_mode: CodexAuthMode,
+) -> Result<(String, bool), String> {
+    let mut doc = parse_codex_config(original)?;
+    let mode_changed = CodexAuthMode::from_config(&doc) != auth_mode;
+    let provider_exists = doc
+        .get("model_providers")
+        .and_then(|item| item.as_table_like())
+        .and_then(|providers| providers.get("sub2api"))
+        .is_some();
+    let root = doc.as_table_mut();
+    // Set up a new installation without changing existing model choices or catalog paths.
+    if !provider_exists && root.get("model_provider").is_none() {
+        set_value(root, "model_provider", "sub2api".into());
     }
-    // 补齐缺失的 root 键。
-    for (key, value) in root_entries(catalog_val) {
-        if !seen_root.contains(&key) {
-            out.push_str(&format!("{key} = {value}\n"));
+    if !provider_exists && root.get("model_catalog_json").is_none() {
+        set_value(root, "model_catalog_json", "~/.codex/models.json".into());
+    }
+    match auth_mode {
+        CodexAuthMode::ApiKey => {
+            set_value(root, "preferred_auth_method", "apikey".into());
+            set_value(root, "forced_login_method", "api".into());
+        }
+        CodexAuthMode::Chatgpt => {
+            root.remove("preferred_auth_method");
+            set_value(root, "forced_login_method", "chatgpt".into());
         }
     }
 
-    // 更新供应商连接配置，其余表原样保留。
-    let mut in_provider = false;
-    let mut seen_provider = false;
-    let mut seen_websockets = false;
-    // API Key 或流式支持变化时写入并备份。
-    let mut changed = false;
-    let mut old_token = String::new();
-    for line in lines.iter().skip(first_table) {
-        let line = *line;
-        let trimmed = line.trim();
-        let indent = &line[..line.len() - trimmed.len()];
-        if trimmed.split('#').next().unwrap_or("").trim() == "[model_providers.sub2api]" {
-            in_provider = true;
-            seen_provider = true;
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        }
-        if in_provider {
-            if trimmed.starts_with('[') {
-                if !seen_websockets {
-                    out.push_str(&format!("supports_websockets = {supports_websockets}\n"));
-                    changed = true;
-                }
-                in_provider = false;
-            } else if trimmed.split('=').next().map(str::trim) == Some("supports_websockets") {
-                seen_websockets = true;
-                let previous = trimmed
-                    .split_once('=')
-                    .map(|(_, value)| value.split('#').next().unwrap_or("").trim());
-                if previous != Some(if supports_websockets { "true" } else { "false" }) {
-                    changed = true;
-                }
-                out.push_str(&format!(
-                    "{indent}supports_websockets = {supports_websockets}\n"
-                ));
-                continue;
-            } else if trimmed.starts_with("base_url") {
-                out.push_str(&format!("{indent}base_url = \"{base}/v1\"\n"));
-                continue;
-            } else if trimmed.starts_with("experimental_bearer_token") {
-                // 提取旧 token 用于对比（含引号，若缺失则为空串）。
-                if let Some(eq) = trimmed.find('=') {
-                    old_token = trimmed[eq + 1..].trim().to_string();
-                }
-                let new_token = format!("\"{bearer_token}\"");
-                if old_token != new_token {
-                    changed = true;
-                }
-                out.push_str(&format!(
-                    "{indent}experimental_bearer_token = {new_token}\n"
-                ));
-                continue;
+    let providers = ensure_table(root, "model_providers")?;
+    let provider = ensure_table(providers, "sub2api")?;
+    if !provider_exists && provider.get("name").is_none() {
+        set_value(provider, "name", "AI".into());
+    }
+    if !provider_exists && provider.get("base_url").is_none() {
+        set_value(
+            provider,
+            "base_url",
+            format!("{}/v1", base_url.trim_end_matches('/')).into(),
+        );
+    }
+    if !provider_exists && provider.get("wire_api").is_none() {
+        set_value(provider, "wire_api", "responses".into());
+    }
+    if !provider_exists
+        || !bearer_token.is_empty()
+        || provider.get("experimental_bearer_token").is_some()
+    {
+        set_value(provider, "experimental_bearer_token", bearer_token.into());
+    }
+    if !provider_exists || supports_websockets || provider.get("supports_websockets").is_some() {
+        set_value(provider, "supports_websockets", supports_websockets.into());
+    }
+    match auth_mode {
+        CodexAuthMode::Chatgpt => set_value(provider, "requires_openai_auth", true.into()),
+        CodexAuthMode::ApiKey => {
+            if provider.get("requires_openai_auth").is_some() {
+                set_value(provider, "requires_openai_auth", false.into());
             }
         }
-        out.push_str(line);
-        out.push('\n');
     }
-
-    if in_provider && !seen_websockets {
-        out.push_str(&format!("supports_websockets = {supports_websockets}\n"));
-        changed = true;
-    }
-
-    // provider 表原本不存在时整体插入。
-    if !seen_provider {
-        changed = true;
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str("[model_providers.sub2api]\n");
-        out.push_str("name = \"AI\"\n");
-        out.push_str(&format!("base_url = \"{base}/v1\"\n"));
-        out.push_str(&format!("experimental_bearer_token = \"{bearer_token}\"\n"));
-        out.push_str("wire_api = \"responses\"\n");
-        out.push_str(&format!("supports_websockets = {supports_websockets}\n"));
-    }
-
-    let candidate = if out.ends_with('\n') { out } else { out + "\n" };
-    (candidate, changed)
-}
-
-fn root_value<'a>(trimmed: &str, catalog_val: &'a str) -> Option<(&'static str, &'a str)> {
-    let key = if trimmed.starts_with("model_provider") {
-        "model_provider"
-    } else if trimmed.starts_with("preferred_auth_method") {
-        "preferred_auth_method"
-    } else if trimmed.starts_with("forced_login_method") {
-        "forced_login_method"
-    } else if trimmed.starts_with("model_catalog_json") {
-        "model_catalog_json"
-    } else {
-        return None;
-    };
-    let value = match key {
-        "model_provider" => "\"sub2api\"",
-        "preferred_auth_method" => "\"apikey\"",
-        "forced_login_method" => "\"api\"",
-        "model_catalog_json" => catalog_val,
-        _ => unreachable!(),
-    };
-    Some((key, value))
-}
-
-fn root_entries(_catalog_val: &str) -> Vec<(&'static str, &str)> {
-    vec![
-        ("model_provider", "\"sub2api\""),
-        ("preferred_auth_method", "\"apikey\""),
-        ("forced_login_method", "\"api\""),
-        ("model_catalog_json", _catalog_val),
-    ]
+    Ok((doc.to_string(), mode_changed))
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -530,7 +540,17 @@ pub fn restore_backup(app: String, name: String) -> Result<(), String> {
         return Err("备份不存在。".into());
     }
     let target = restore_target(&app, &name)?;
-    fs::copy(&path, &target).map_err(|error| format!("还原备份失败：{error}"))?;
+    let content = fs::read_to_string(&path).map_err(|error| format!("读取备份失败：{error}"))?;
+    if app == "codex" && name.starts_with("config.") {
+        parse_codex_config(&content)?;
+        match fs::read_to_string(&target) {
+            Ok(current) if current != content => back_up_content(&current, &app, "config")?,
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("读取当前配置失败：{error}")),
+        }
+    }
+    write_atomic(&target, &content)?;
     append_log(&format!("已从备份还原：{name}"));
     Ok(())
 }
@@ -547,13 +567,31 @@ fn restore_target(app: &str, name: &str) -> Result<PathBuf, String> {
 
 fn back_up_content(content: &str, app: &str, kind: &str) -> Result<(), String> {
     let dir = app_backups_dir(app)?;
-    let stamp = SystemTime::now()
+    back_up_to_directory(&dir, content, kind)
+}
+
+fn back_up_to_directory(dir: &Path, content: &str, kind: &str) -> Result<(), String> {
+    let mut stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs();
-    let name = format!("{kind}.{stamp}.bak");
-    fs::write(dir.join(&name), content).map_err(|error| format!("备份失败：{error}"))?;
-    Ok(())
+    loop {
+        let path = dir.join(format!("{kind}.{stamp}.bak"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                return file
+                    .write_all(content.as_bytes())
+                    .map_err(|error| format!("备份失败：{error}"));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => stamp += 1,
+            Err(error) => return Err(format!("备份失败：{error}")),
+        }
+    }
 }
 
 /// 仅当目标文件内容与将写入的新内容不同时才写入；写入后用新内容生成一次备份，
@@ -574,9 +612,31 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content).map_err(|error| format!("写入失败：{error}"))?;
-    fs::rename(&tmp, path).map_err(|error| format!("替换文件失败：{error}"))
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let mut temporary_name = path.as_os_str().to_os_string();
+    temporary_name.push(format!(".sub2api-{}-{stamp}.tmp", std::process::id()));
+    let tmp = PathBuf::from(temporary_name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|error| format!("创建临时文件失败：{error}"))?;
+    let result = (|| {
+        use std::io::Write;
+        file.write_all(content.as_bytes())
+            .map_err(|error| format!("写入失败：{error}"))?;
+        Ok::<(), String>(())
+    })();
+    drop(file);
+    let result = result
+        .and_then(|()| fs::rename(&tmp, path).map_err(|error| format!("替换文件失败：{error}")));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// 读取打包携带的模型清单 models.json。
@@ -767,58 +827,234 @@ pub async fn refresh_model_sources() {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_codex_config;
+    use super::{
+        back_up_to_directory, merge_codex_config, parse_codex_config, write_atomic, CodexAuthMode,
+    };
+
+    const SAMPLE: &str = r#"# personal settings
+model = "gpt-6.1-terra"
+model_reasoning_effort = "high"
+model_provider = "sub2api"
+preferred_auth_method = "apikey"
+forced_login_method = "api"
+model_catalog_json = "~/.codex/models.json"
+openai_base_url = "https://preserve.example"
+
+[model_providers.other]
+requires_openai_auth = true
+experimental_bearer_token = "other-key"
+
+[model_providers.sub2api]
+name = "custom name"
+base_url = "https://custom.example/v1"
+experimental_bearer_token = 'key-with-"quotes"'
+wire_api = "responses"
+supports_websockets = true # retain comment
+
+[windows]
+sandbox = "elevated"
+"#;
 
     #[test]
-    fn creates_provider_with_selected_websocket_support() {
-        for enabled in [false, true] {
-            let (config, changed) = merge_codex_config(
-                "model = \"keep-model\"\n[windows]\nsandbox = \"elevated\"\n",
-                "https://example.com",
-                "test-key",
-                enabled,
-            );
-            assert!(changed);
-            assert!(config.contains("model = \"keep-model\"\n"));
-            assert!(config.contains(&format!(
-                "[model_providers.sub2api]\nname = \"AI\"\nbase_url = \"https://example.com/v1\"\nexperimental_bearer_token = \"test-key\"\nwire_api = \"responses\"\nsupports_websockets = {enabled}\n"
-            )));
-        }
+    fn switch_modes_preserves_other_settings_and_repeated_save_is_unchanged() {
+        let key = "key-with-\"quotes\"";
+        let (mixed, changed) = merge_codex_config(
+            SAMPLE,
+            "https://unrelated.example",
+            key,
+            true,
+            CodexAuthMode::Chatgpt,
+        )
+        .unwrap();
+        assert!(changed);
+        let parsed = parse_codex_config(&mixed).unwrap();
+        assert_eq!(CodexAuthMode::from_config(&parsed), CodexAuthMode::Chatgpt);
+        assert!(parsed.get("preferred_auth_method").is_none());
+        assert_eq!(parsed["forced_login_method"].as_str(), Some("chatgpt"));
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["requires_openai_auth"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["base_url"].as_str(),
+            Some("https://custom.example/v1")
+        );
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["experimental_bearer_token"].as_str(),
+            Some(key)
+        );
+        assert_eq!(
+            parsed["model_providers"]["other"]["experimental_bearer_token"].as_str(),
+            Some("other-key")
+        );
+        assert_eq!(
+            parsed["openai_base_url"].as_str(),
+            Some("https://preserve.example")
+        );
+        assert_eq!(parsed["windows"]["sandbox"].as_str(), Some("elevated"));
+        assert!(mixed.contains("# retain comment"));
+        let (again, changed) = merge_codex_config(
+            &mixed,
+            "https://unrelated.example",
+            key,
+            true,
+            CodexAuthMode::Chatgpt,
+        )
+        .unwrap();
+        assert!(!changed);
+        assert_eq!(mixed, again);
+        let (api, changed) = merge_codex_config(
+            &mixed,
+            "https://unrelated.example",
+            key,
+            true,
+            CodexAuthMode::ApiKey,
+        )
+        .unwrap();
+        assert!(changed);
+        let parsed = parse_codex_config(&api).unwrap();
+        assert_eq!(parsed["preferred_auth_method"].as_str(), Some("apikey"));
+        assert_eq!(parsed["forced_login_method"].as_str(), Some("api"));
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["requires_openai_auth"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed["model_providers"]["other"]["requires_openai_auth"].as_bool(),
+            Some(true)
+        );
     }
 
     #[test]
-    fn inserts_missing_support_inside_provider_and_does_not_repeat_backup() {
-        for following_table in ["", "\n[windows]\nsandbox = \"elevated\"\n"] {
-            let original = format!(
-                "[model_providers.sub2api] # provider\nexperimental_bearer_token = \"test-key\"\n{following_table}"
-            );
-            let (config, changed) =
-                merge_codex_config(&original, "https://example.com", "test-key", false);
-            assert!(changed);
-            let provider = config.split("[windows]").next().unwrap();
-            assert!(provider.contains("supports_websockets = false\n"));
-            assert_eq!(config.matches("supports_websockets").count(), 1);
-            let (_, changed_again) =
-                merge_codex_config(&config, "https://example.com", "test-key", false);
-            assert!(!changed_again);
-        }
+    fn new_config_defaults_to_api_key_and_escapes_credentials() {
+        let key = "key-with-\"quote";
+        let (config, changed) = merge_codex_config(
+            "",
+            "https://example.com/",
+            key,
+            false,
+            CodexAuthMode::ApiKey,
+        )
+        .unwrap();
+        assert!(!changed);
+        let parsed = parse_codex_config(&config).unwrap();
+        assert_eq!(CodexAuthMode::from_config(&parsed), CodexAuthMode::ApiKey);
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["experimental_bearer_token"].as_str(),
+            Some(key)
+        );
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["base_url"].as_str(),
+            Some("https://example.com/v1")
+        );
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["supports_websockets"].as_bool(),
+            Some(false)
+        );
     }
 
     #[test]
-    fn changes_support_without_changing_key_or_other_provider() {
-        let original = "[model_providers.other]\nsupports_websockets = true\n[model_providers.sub2api]\nexperimental_bearer_token = \"test-key\"\nsupports_websockets = false # disabled\n[windows]\nsandbox = \"elevated\"\n";
-        let (enabled, changed) =
-            merge_codex_config(original, "https://example.com", "test-key", true);
+    fn key_update_preserves_chatgpt_auth_and_other_config() {
+        let (mixed, _) = merge_codex_config(
+            SAMPLE,
+            "https://example.com",
+            "old-key",
+            true,
+            CodexAuthMode::Chatgpt,
+        )
+        .unwrap();
+        let (updated, changed) = merge_codex_config(
+            &mixed,
+            "https://other.example",
+            "new-key",
+            true,
+            CodexAuthMode::Chatgpt,
+        )
+        .unwrap();
+        assert!(!changed);
+        let parsed = parse_codex_config(&updated).unwrap();
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["experimental_bearer_token"].as_str(),
+            Some("new-key")
+        );
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["requires_openai_auth"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(parsed["forced_login_method"].as_str(), Some("chatgpt"));
+        assert_eq!(
+            parsed["model_providers"]["sub2api"]["base_url"].as_str(),
+            Some("https://custom.example/v1")
+        );
+    }
+
+    #[test]
+    fn switching_existing_minimal_provider_does_not_add_unrelated_settings() {
+        let original = "forced_login_method = 'api'\npreferred_auth_method = 'apikey'\n[model_providers.sub2api]\nexperimental_bearer_token = 'key'\n";
+        let (updated, changed) = merge_codex_config(
+            original,
+            "https://example.com",
+            "key",
+            false,
+            CodexAuthMode::Chatgpt,
+        )
+        .unwrap();
         assert!(changed);
-        assert!(enabled.contains("[model_providers.other]\nsupports_websockets = true\n"));
-        assert!(enabled.contains("supports_websockets = true\n[windows]"));
-        assert!(enabled.contains("experimental_bearer_token = \"test-key\"\n"));
-        let (disabled, changed) =
-            merge_codex_config(&enabled, "https://example.com", "test-key", false);
-        assert!(changed);
-        assert!(disabled.contains("supports_websockets = false\n[windows]"));
-        let (_, changed_again) =
-            merge_codex_config(&disabled, "https://example.com", "test-key", false);
-        assert!(!changed_again);
+        let config = parse_codex_config(&updated).unwrap();
+        assert!(config.get("model_provider").is_none());
+        assert!(config.get("model_catalog_json").is_none());
+        let provider = config["model_providers"]["sub2api"].as_table().unwrap();
+        assert_eq!(provider.len(), 2);
+        assert_eq!(provider["experimental_bearer_token"].as_str(), Some("key"));
+        assert_eq!(provider["requires_openai_auth"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn invalid_config_is_rejected_without_exposing_content() {
+        let error = merge_codex_config(
+            "experimental_bearer_token = \"secret",
+            "https://example.com",
+            "new",
+            false,
+            CodexAuthMode::ApiKey,
+        )
+        .unwrap_err();
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn rapid_config_backups_keep_each_previous_version() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sub2api-backup-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        back_up_to_directory(&dir, "first", "config").unwrap();
+        back_up_to_directory(&dir, "second", "config").unwrap();
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(std::fs::read_to_string(&entries[0]).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&entries[1]).unwrap(), "second");
+        let target = dir.join("config.toml");
+        let existing_tmp = dir.join("config.tmp");
+        std::fs::write(&existing_tmp, "keep").unwrap();
+        write_atomic(&target, "changed").unwrap();
+        write_atomic(&target, &std::fs::read_to_string(&entries[0]).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&existing_tmp).unwrap(), "keep");
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_file(existing_tmp).unwrap();
+        for path in entries {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 }

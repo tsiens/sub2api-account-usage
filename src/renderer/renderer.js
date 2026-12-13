@@ -219,6 +219,7 @@ window.sub2api.getState().then(render).catch((error) => toast(error.message || '
 
 let codexEnabled = false;
 let codexModelTree = [];
+let codexModelSelection = null;
 
 function updateCodexEnabled(baseUrl) {
   codexEnabled = Boolean(baseUrl && baseUrl.trim());
@@ -229,11 +230,14 @@ function updateCodexEnabled(baseUrl) {
 }
 
 async function initCodex() {
+  $('saveCodex').disabled = true;
   try {
-    const config = await window.sub2api.getCodexConfig();
-    const provider = config.match(/^[ \t]*\[model_providers\.sub2api\][ \t]*(?:#[^\r\n]*)?\r?\n([\s\S]*?)(?=^[ \t]*\[|(?![\s\S]))/m)?.[1] || '';
-    $('codexBearerToken').value = extractBearerToken(provider);
-    $('codexSupportsWebsockets').checked = /^[ \t]*supports_websockets\s*=\s*true\s*(?:#.*)?$/m.test(provider);
+    const config = await window.sub2api.getCodexSettings();
+    $('codexBearerToken').value = config.bearerToken;
+    $('codexSupportsWebsockets').checked = config.supportsWebsockets;
+    $('codexAuthMode').value = config.authMode;
+    updateCodexAuthNote();
+    $('saveCodex').disabled = false;
   } catch (error) {
     toast(error.message || '读取 Codex 配置失败');
   }
@@ -241,13 +245,9 @@ async function initCodex() {
   renderBackups();
 }
 
-function extractBearerToken(toml) {
-  const match = toml.match(/experimental_bearer_token\s*=\s*"([^"]*)"/);
-  return match ? match[1] : '';
-}
-
 async function refreshModelTree() {
   const treeEl = $('modelTree');
+  codexModelSelection = null;
   treeEl.innerHTML = '<div class="model-loading">加载中...</div>';
   try {
     await window.sub2api.prepareModels();
@@ -256,6 +256,7 @@ async function refreshModelTree() {
       window.sub2api.readModels(),
     ]);
     await renderModelTree(files, own?.models || []);
+    codexModelSelection = JSON.stringify(selectedCodexModels());
   } catch (error) {
     treeEl.innerHTML = `<div class="model-error">${escapeHtml(error.message || '加载失败')}</div>`;
   }
@@ -350,10 +351,13 @@ async function saveCodexConfig() {
   const config = (await window.sub2api.getState());
   const baseUrl = config.config?.baseUrl || '';
   const token = $('codexBearerToken').value.trim();
-  await window.sub2api.saveCodexConfig({ baseUrl, bearerToken: token, supportsWebsockets: $('codexSupportsWebsockets').checked });
+  return window.sub2api.saveCodexConfig({ baseUrl, bearerToken: token, supportsWebsockets: $('codexSupportsWebsockets').checked, authMode: $('codexAuthMode').value });
 }
 
-async function saveModels() {
+function updateCodexAuthNote() { $('codexAuthNote').hidden = $('codexAuthMode').value !== 'chatgpt'; }
+$('codexAuthMode').addEventListener('change', updateCodexAuthNote);
+
+function selectedCodexModels() {
   const sel = [];
   document.querySelectorAll('#modelTree input[data-model]:checked').forEach((box) => {
     sel.push({
@@ -361,17 +365,33 @@ async function saveModels() {
       model: box.dataset.model,
     });
   });
+  return sel;
+}
+
+async function saveModels() {
+  const sel = selectedCodexModels();
   await window.sub2api.saveModels(sel);
+  codexModelSelection = JSON.stringify(sel);
 }
 
 async function saveCodex() {
+  const button = $('saveCodex');
+  if (button.disabled) return;
+  button.disabled = true;
+  let modeChanged = false;
   try {
-    await saveCodexConfig();
-    await saveModels();
+    modeChanged = await saveCodexConfig();
+    if (codexModelSelection !== null && (!modeChanged || JSON.stringify(selectedCodexModels()) !== codexModelSelection)) {
+      await saveModels();
+    }
     renderBackups();
-    toast('配置与模型已保存');
+    toast(modeChanged ? '认证模式已保存，请重启 Codex；如需登录，请在 Codex 官方界面操作。' : codexModelSelection === null ? '配置已保存，模型列表未加载，未修改模型。' : '配置与模型已保存');
   } catch (error) {
-    toast(error.message || '保存失败');
+    renderBackups();
+    const message = error.message || '保存失败';
+    toast(modeChanged ? `认证模式已保存，请重启 Codex；模型保存失败：${message}` : message);
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -469,7 +489,8 @@ $('previewModal').addEventListener('click', (event) => {
 async function restoreBackupFile(app, name) {
   try {
     await window.sub2api.restoreBackup(app, name);
-    toast('已还原');
+    if (app === 'codex' && name.startsWith('config.')) await initCodex();
+    toast(app === 'codex' && name.startsWith('config.') ? '配置已还原，请重启 Codex。' : '已还原');
     renderBackups();
   } catch (error) {
     toast(error.message || '还原失败');

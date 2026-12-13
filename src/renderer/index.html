@@ -54,6 +54,7 @@
         <div class="codex-section">
           <div class="codex-head"><h2>配置</h2></div>
           <p class="codex-note">将 Codex 连接信息写入 <button type="button" class="link-button" id="openCodexConfig"><code>~/.codex/config.toml</code></button>，合并保留原有内容。</p>
+          <div class="codex-field"><label for="codexAuthMode">认证模式</label><select id="codexAuthMode"><option value="apikey">API Key（默认）</option><option value="chatgpt">ChatGPT 混合认证（实验性）</option></select><p class="codex-auth-note" id="codexAuthNote" hidden>需要访问 OpenAI 官方认证服务；如需登录，请在 Codex 官方界面操作。无法访问时建议使用 API Key 模式。该组合不保证兼容官方功能，手机远程控制和 Sub2API 计费需实际验证。</p></div>
           <label class="codex-streaming"><span>流式支持</span><input id="codexSupportsWebsockets" type="checkbox" role="switch"></label>
           <div class="codex-field">
             <label>API Key</label>

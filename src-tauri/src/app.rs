@@ -386,6 +386,7 @@ pub fn run() {
             open_admin_page,
             show_float_menu,
             crate::codex::get_codex_config,
+            crate::codex::get_codex_settings,
             crate::codex::open_codex_config,
             crate::codex::restart_codex,
             crate::codex::save_codex_config,
