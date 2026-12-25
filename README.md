@@ -44,6 +44,20 @@ Windows 10/11 系统托盘中的 Sub2API 账户用量监控工具，同时面向
 - 认证模式默认为 API Key；也可选择实验性的 ChatGPT 混合认证。混合认证需要能够访问 OpenAI 官方认证服务，并在 Codex 官方界面登录；无法访问时可继续使用 API Key 模式。切换后请重启 Codex。手机远程控制、模型请求及 Sub2API 计费需要在实际环境中分别验证。
 - 模型清单由随程序携带的 `models.json` 统一管理，按供应商分组（如 Codex、DeepSeek）勾选需要启用的模型，保存后生成 `~/.codex/models.json`。
 - 带网络来源（source）的供应商会在启动和检查更新时自动拉取最新的模型列表，GitHub 无法直接访问时自动改用代理重试；无法匹配到供应商的旧模型会归入“无法溯源”分组，便于保留或取消。
+- 安装目录下的 `models.user.json` 保存用户自定义模型，软件更新不会覆盖它。可在 Codex 页面点击“编辑自定义清单”，用系统默认程序编辑；保存文件后重新打开 Codex 页面即可读取。它是一个 JSON 数组，按供应商 `provider`、`name` 和模型 `slug` 匹配，只需写需要覆盖的字段。例如：
+
+  ```json
+  [
+    {
+      "provider": "codex",
+      "name": "DeepSeek",
+      "models": [{ "slug": "deepseek-flash", "context_window": 200000 }]
+    }
+  ]
+  ```
+
+  合并时用户字段优先，其余字段使用新版内置数据；将条目设置 `"$delete": true` 可以移除对应供应商或模型，`"$remove": ["字段名"]` 可移除对象字段。模型的普通 `null` 值仍表示 `null`。
+- 升级时会直接覆盖 `_up_/models.json`，即使手动修改过也会被替换。请把自定义模型写入安装目录下的 `models.user.json`。
 - 配置修改前会备份原文件；模型保存有变化时也会生成备份。备份位于安装目录 `provider/codex/backups`，可按时间倒序浏览，支持打开预览、还原或删除。
 
 ## 刷新设置

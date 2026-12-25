@@ -391,6 +391,7 @@ pub fn run() {
             crate::codex::restart_codex,
             crate::codex::save_codex_config,
             crate::codex::prepare_models,
+            crate::codex::open_custom_models,
             crate::codex::list_model_files,
             crate::codex::read_models,
             crate::codex::save_models,

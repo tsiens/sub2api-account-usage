@@ -4,6 +4,7 @@
 document.addEventListener('contextmenu', (event) => event.preventDefault());
 
 const $ = (id) => document.getElementById(id);
+const errorText = (error, fallback) => typeof error === 'string' ? error : error?.message || fallback;
 let pending2fa = null;
 let lastConfigKey = '';
 let lastAccountsKey = '';
@@ -258,7 +259,7 @@ async function refreshModelTree() {
     await renderModelTree(files, own?.models || []);
     codexModelSelection = JSON.stringify(selectedCodexModels());
   } catch (error) {
-    treeEl.innerHTML = `<div class="model-error">${escapeHtml(error.message || '加载失败')}</div>`;
+    treeEl.innerHTML = `<div class="model-error">${escapeHtml(errorText(error, '加载失败'))}</div>`;
   }
 }
 

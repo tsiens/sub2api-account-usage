@@ -125,6 +125,7 @@ code { color: var(--accent); }
 .codex-head { display: flex; align-items: center; gap: 10px; }
 .codex-head h2 { margin: 0; }
 .codex-head .icon-button { margin-left: auto; }
+.model-custom-button { margin-left: auto; padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel-2); color: var(--text); font-size: 12px; }
 .codex-note { color: var(--muted); font-size: 12px; margin: 8px 0 14px; }
 .codex-note code { color: var(--accent); }
 .codex-streaming { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; color: var(--muted); font-size: 12px; cursor: pointer; }

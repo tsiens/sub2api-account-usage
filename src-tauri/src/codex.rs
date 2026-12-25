@@ -30,6 +30,10 @@ pub fn open_codex_config() -> Result<(), String> {
     if !path.exists() {
         return Err("~/.codex/config.toml 不存在。".into());
     }
+    open_path(&path)
+}
+
+fn open_path(path: &Path) -> Result<(), String> {
     let operation: Vec<u16> = "open\0".encode_utf16().collect();
     let file: Vec<u16> = path
         .as_os_str()
@@ -47,9 +51,29 @@ pub fn open_codex_config() -> Result<(), String> {
         )
     };
     if result as isize <= 32 {
-        return Err("无法打开 config.toml。".into());
+        return Err("无法使用系统默认程序打开文件。".into());
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn open_custom_models() -> Result<(), String> {
+    let path = crate::model_overrides::user_path()?;
+    if !path.exists() {
+        use std::io::Write;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => file
+                .write_all(b"[]\n")
+                .map_err(|error| format!("创建自定义清单失败：{error}"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("创建自定义清单失败：{error}")),
+        }
+    }
+    open_path(&path)
 }
 
 fn app_data_dir(app: &str) -> PathBuf {
@@ -608,7 +632,7 @@ fn write_if_changed(path: &Path, content: &str, app: &str, kind: &str) -> Result
     back_up_content(content, app, kind)
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("创建目录失败：{error}"))?;
     }
@@ -649,7 +673,9 @@ fn read_manifest() -> Result<Value, String> {
     if !path.exists() {
         return Ok(json!([]));
     }
-    read_json(&path)
+    let base = read_json(&path)?;
+    let user = crate::model_overrides::load_user(&crate::model_overrides::user_path()?)?;
+    crate::model_overrides::merge_manifest(&base, &user)
 }
 
 /// 归一化一条清单条目里的模型数组。
@@ -727,9 +753,11 @@ async fn supplier_models(supplier: &Value) -> Result<Vec<Value>, String> {
     let name = supplier.get("name").and_then(|v| v.as_str()).unwrap_or("");
     if !source.is_empty() {
         // 优先使用缓存中已拉取的最新模型，避免每次切换标签页都访问网络。
-        if let Some(cached) = cached_supplier_models(name) {
+        if let Some(cached) = cached_supplier_models(name, source) {
             if !cached.is_empty() {
-                return Ok(cached);
+                let user =
+                    crate::model_overrides::load_user(&crate::model_overrides::user_path()?)?;
+                return crate::model_overrides::merge_source_models(supplier, cached, &user);
             }
         }
         // 缓存缺失时实时拉取一次作为兜底。
@@ -737,7 +765,9 @@ async fn supplier_models(supplier: &Value) -> Result<Vec<Value>, String> {
             Ok(content) => {
                 let remote = normalize_models(&content);
                 if !remote.is_empty() {
-                    return Ok(remote);
+                    let user =
+                        crate::model_overrides::load_user(&crate::model_overrides::user_path()?)?;
+                    return crate::model_overrides::merge_source_models(supplier, remote, &user);
                 }
             }
             Err(error) => append_log(&format!("模型网络拉取失败（{source}）：{error}")),
@@ -747,13 +777,15 @@ async fn supplier_models(supplier: &Value) -> Result<Vec<Value>, String> {
 }
 
 /// 读取某个供应商的缓存模型（sources-cache.json），无缓存则返回 None。
-fn cached_supplier_models(name: &str) -> Option<Vec<Value>> {
+fn cached_supplier_models(name: &str, source: &str) -> Option<Vec<Value>> {
     let path = sources_cache_path();
     let text = fs::read_to_string(&path).ok()?;
     let cache: Value = serde_json::from_str(&text).ok()?;
     let suppliers = cache.get("suppliers")?.as_array()?;
     for supplier in suppliers {
-        if supplier.get("name").and_then(|v| v.as_str()) == Some(name) {
+        if supplier.get("name").and_then(|v| v.as_str()) == Some(name)
+            && supplier.get("source").and_then(|v| v.as_str()) == Some(source)
+        {
             let models = supplier.get("models")?.as_array()?.clone();
             if !models.is_empty() {
                 return Some(models);
@@ -785,7 +817,7 @@ pub async fn refresh_model_sources() {
             .get("source")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let mut entry = json!({ "name": name });
+        let mut entry = json!({ "name": name, "source": source });
         if source.is_empty() {
             let models = normalize_models(supplier);
             if !models.is_empty() {
@@ -799,10 +831,9 @@ pub async fn refresh_model_sources() {
                 }
                 Err(error) => {
                     append_log(&format!("模型 source 拉取失败（{name}）：{error}"));
-                    // 拉取失败时保留本地内联 models 作为兜底。
-                    let inline = normalize_models(supplier);
-                    if !inline.is_empty() {
-                        entry["models"] = json!(inline);
+                    // 缓存只保存远端原始数据，避免把用户覆盖项重复应用。
+                    if let Some(previous) = cached_supplier_models(&name, source) {
+                        entry["models"] = json!(previous);
                     }
                 }
             }
