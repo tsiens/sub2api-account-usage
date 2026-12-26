@@ -397,6 +397,9 @@ async function saveCodex() {
 }
 
 $('openCodexConfig').addEventListener('click', () => window.sub2api.openCodexConfig().catch((e) => toast(e.message || '打开失败')));
+$('openCustomModels').addEventListener('click', () => {
+  window.sub2api.openCustomModels().catch((error) => toast(errorText(error, '打开自定义清单失败')));
+});
 $('saveCodex').addEventListener('click', saveCodex);
 $('restartCodex').addEventListener('click', async () => {
   const button = $('restartCodex');
