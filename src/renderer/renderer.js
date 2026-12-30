@@ -28,7 +28,7 @@ function integer(value) { return Number.isFinite(Number(value)) ? new Intl.Numbe
 function countdown(value) {
   const target = Date.parse(String(value || ''));
   if (!Number.isFinite(target)) return '';
-  const seconds = Math.max(0, Math.floor((target - Date.now()) / 1000));
+  const seconds = Math.max(0, Math.ceil((target - Date.now()) / 1000));
   if (!seconds) return '';
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor((seconds % 86400) / 3600);

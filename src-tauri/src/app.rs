@@ -667,15 +667,49 @@ async fn refresh_usage(app: &AppHandle, runtime: Arc<RuntimeState>) {
     runtime.broadcast(app);
 }
 
+fn quota_reset_due(
+    accounts: &[crate::models::AccountUsage],
+    last_check: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    accounts.iter().any(|item| {
+        ["five_hour", "seven_day", "weekly", "monthly"]
+            .iter()
+            .any(|&window| {
+                item.usage[window]["resets_at"]
+                    .as_str()
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .is_some_and(|reset| last_check < reset && reset <= now)
+            })
+    })
+}
+
 fn start_timers(app: AppHandle, runtime: Arc<RuntimeState>) {
     let refresh_app = app.clone();
     let refresh_runtime = runtime.clone();
     tauri::async_runtime::spawn(async move {
+        let mut last_check = Utc::now();
+        let mut last_refresh = tokio::time::Instant::now();
         loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let now = Utc::now();
+            let reset_due = {
+                let state = refresh_runtime.state.lock().expect("public state poisoned");
+                quota_reset_due(&state.accounts, last_check, now)
+            };
+            // Consume each reset once, even if the server returns the old timestamp.
+            last_check = now;
             let interval = refresh_runtime.service.config().update_interval;
-            tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
-            if platform::idle_seconds() < interval {
+            let periodic = last_refresh.elapsed().as_secs() >= interval;
+            if !periodic && !reset_due {
+                continue;
+            }
+            let active = platform::idle_seconds() < interval;
+            if active {
                 refresh_usage(&refresh_app, refresh_runtime.clone()).await;
+            }
+            if periodic || active {
+                last_refresh = tokio::time::Instant::now();
             }
         }
     });
@@ -1076,12 +1110,11 @@ fn format_countdown(value: Option<&Value>) -> String {
     else {
         return String::new();
     };
-    let seconds = (target.with_timezone(&Utc) - Utc::now())
-        .num_seconds()
-        .max(0);
-    if seconds == 0 {
+    let delta = target.with_timezone(&Utc) - Utc::now();
+    if delta <= chrono::Duration::zero() {
         return String::new();
     }
+    let seconds = delta.num_seconds() + i64::from(delta.subsec_nanos() > 0);
     let days = seconds / 86_400;
     let hours = seconds % 86_400 / 3600;
     let minutes = seconds % 3600 / 60;
@@ -1105,7 +1138,41 @@ fn number(value: &Value) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_float_position, MonitorGeometry};
+    use super::{clamp_float_position, quota_reset_due, MonitorGeometry};
+    use chrono::{TimeDelta, Utc};
+    use serde_json::json;
+
+    #[test]
+    fn quota_reset_fires_once_at_the_boundary_for_any_account() {
+        let now = Utc::now();
+        let before = now - TimeDelta::seconds(1);
+        let later = now + TimeDelta::seconds(30);
+        let account = |usage| crate::models::AccountUsage {
+            account: json!({}),
+            usage,
+        };
+        let accounts = [
+            account(json!({"five_hour":{"resets_at":"invalid"}})),
+            account(json!({"five_hour":{"resets_at":now}, "seven_day":{"resets_at":now}})),
+            account(json!({"weekly":{"resets_at":later}})),
+        ];
+        assert!(!quota_reset_due(
+            &accounts,
+            before,
+            now - TimeDelta::milliseconds(1)
+        ));
+        assert!(quota_reset_due(&accounts, before, now));
+        assert!(!quota_reset_due(
+            &accounts,
+            now,
+            now + TimeDelta::seconds(1)
+        ));
+        assert!(quota_reset_due(
+            &accounts,
+            now,
+            later + TimeDelta::minutes(1)
+        ));
+    }
     use crate::models::FloatPosition;
 
     fn monitor_with_work_area(
